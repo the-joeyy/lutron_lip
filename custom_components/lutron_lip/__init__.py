@@ -168,7 +168,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
         _LOGGER.debug("Working on area %s", area.name)
         for output in area.outputs:
             _LOGGER.debug("Working on output %s", output.output_type)
-            if output.is_motor or output.is_shade:
+            if output.is_motor or output.is_shade or output.is_venetian:
                 entry_data.covers.append(output)
                 platform = Platform.COVER
             elif output.is_fan:

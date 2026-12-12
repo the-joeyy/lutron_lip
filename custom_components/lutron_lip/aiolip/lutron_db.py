@@ -452,6 +452,7 @@ class Output(Device):
     is_dimmable: bool = field(init=False, default=False)
     is_light: bool = field(init=False, default=False)
     is_shade: bool = field(init=False, default=False)
+    is_venetian: bool = field(init=False, default=False)
     is_motor: bool = field(init=False, default=False)
     is_fan: bool = field(init=False, default=False)
     is_switch: bool = field(init=False, default=False)
@@ -470,6 +471,8 @@ class Output(Device):
             self.is_switch = True
         elif t == "SYSTEM_SHADE":
             self.is_shade = True
+        elif t == "VENETIAN_BLIND":
+            self.is_venetian = True
         elif t.startswith("MOTOR"):
             self.is_motor = True
         elif t == "CEILING_FAN_TYPE":
@@ -497,6 +500,22 @@ class Output(Device):
     def stop(self) -> LIPCommand:
         """Return a command to stop the motor."""
         return self._execute(LIPAction.OUTPUT_STOP)
+
+    def set_tilt(self, level: float) -> LIPCommand:
+        """Return a command to set a venetian blind's tilt level (lift unchanged)."""
+        return self._execute(LIPAction.OUTPUT_TILT_LEVEL, value=level)
+
+    def get_tilt(self) -> LIPCommand:
+        """Return a command to get a venetian blind's tilt level."""
+        return self._query(LIPAction.OUTPUT_TILT_LEVEL)
+
+    def stop_lift(self) -> LIPCommand:
+        """Return a command to stop a venetian blind's lift."""
+        return self._execute(LIPAction.OUTPUT_STOP_LIFT)
+
+    def stop_tilt(self) -> LIPCommand:
+        """Return a command to stop a venetian blind's tilt."""
+        return self._execute(LIPAction.OUTPUT_STOP_TILT)
 
     def jog_raise(self) -> LIPCommand:
         """Return a command to start raising the motor."""

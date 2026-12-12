@@ -50,6 +50,9 @@ _LOGGER = logging.getLogger(__name__)
 DOUBLE_TAP_WINDOW = 0.5
 
 
+# Subscription component for a venetian blind's tilt level (lift uses the plain output key)
+TILT = "tilt"
+
 class LutronController:
     """Main Lutron Controller class.
 
@@ -151,6 +154,9 @@ class LutronController:
             ):
                 self._flush_pending_button_press(key)
                 self._dispatch_to_subscribers(key, msg.value)
+            case (LIPMode.OUTPUT, LIPAction.OUTPUT_TILT_LEVEL):
+                self._flush_pending_button_press(key)
+                self._dispatch_to_subscribers((msg.integration_id, TILT), msg.value)
             case (
                 LIPMode.OUTPUT,
                 LIPAction.OUTPUT_UNDOCUMENTED_29 | LIPAction.OUTPUT_UNDOCUMENTED_30,

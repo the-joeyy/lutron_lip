@@ -12,6 +12,7 @@ import voluptuous as vol
 from homeassistant.components.cover import (
     ATTR_CURRENT_POSITION,
     ATTR_POSITION,
+    ATTR_TILT_POSITION,
     CoverEntity,
     CoverEntityFeature,
 )
@@ -36,7 +37,7 @@ from homeassistant.helpers.service import async_extract_entity_ids
 
 
 from . import DOMAIN, LutronData
-from .aiolip import Device, LutronController, Output
+from .aiolip import TILT, Device, LutronController, Output
 from .entity import LutronOutput
 from .travelcalculator import TravelCalculator, TravelStatus
 
@@ -95,6 +96,8 @@ async def async_setup_entry(
             )
         elif device.is_shade:
             entities.append(LutronCover(device, entry_data.controller, config_entry))
+        elif device.is_venetian:
+            entities.append(LutronVenetian(device, entry_data.controller, config_entry))
 
     async_add_entities(entities, True)
 
@@ -574,6 +577,7 @@ class LutronCover(LutronOutput, CoverEntity):
     _attr_supported_features = (
         CoverEntityFeature.OPEN
         | CoverEntityFeature.CLOSE
+        | CoverEntityFeature.STOP
         | CoverEntityFeature.SET_POSITION
     )
 
@@ -621,3 +625,59 @@ class LutronCover(LutronOutput, CoverEntity):
         _LOGGER.debug(
             "Lutron ID: %d updated to %f", self._lutron_device.integration_id, value
         )
+
+
+class LutronVenetian(LutronCover):
+    """A Lutron venetian blind: lift (OUTPUT action 1) and tilt (action 9)."""
+
+    _attr_supported_features = (
+        CoverEntityFeature.OPEN
+        | CoverEntityFeature.CLOSE
+        | CoverEntityFeature.STOP
+        | CoverEntityFeature.SET_POSITION
+        | CoverEntityFeature.OPEN_TILT
+        | CoverEntityFeature.CLOSE_TILT
+        | CoverEntityFeature.STOP_TILT
+        | CoverEntityFeature.SET_TILT_POSITION
+    )
+    _attr_current_cover_tilt_position: int | None = None
+
+    async def async_added_to_hass(self) -> None:
+        """Subscribe to lift (plain output) and tilt levels."""
+        await super().async_added_to_hass()
+        self._controller.subscribe(
+            self._lutron_device.integration_id, TILT, self._tilt_callback
+        )
+
+    async def async_stop_cover(self, **kwargs: Any) -> None:
+        """Stop the lift."""
+        await self._execute_device_command(self._lutron_device.stop_lift)
+
+    async def async_open_cover_tilt(self, **kwargs: Any) -> None:
+        """Open the slats."""
+        await self._execute_device_command(self._lutron_device.set_tilt, 100)
+
+    async def async_close_cover_tilt(self, **kwargs: Any) -> None:
+        """Close the slats."""
+        await self._execute_device_command(self._lutron_device.set_tilt, 0)
+
+    async def async_stop_cover_tilt(self, **kwargs: Any) -> None:
+        """Stop the slats."""
+        await self._execute_device_command(self._lutron_device.stop_tilt)
+
+    async def async_set_cover_tilt_position(self, **kwargs: Any) -> None:
+        """Move the slats to a tilt level."""
+        if ATTR_TILT_POSITION in kwargs:
+            await self._execute_device_command(
+                self._lutron_device.set_tilt, kwargs[ATTR_TILT_POSITION]
+            )
+
+    async def _request_state(self) -> None:
+        """Request lift and tilt."""
+        await super()._request_state()
+        await self._execute_device_command(self._lutron_device.get_tilt)
+
+    def _tilt_callback(self, value: float) -> None:
+        """Update the tilt level."""
+        self._attr_current_cover_tilt_position = round(value)
+        self.async_write_ha_state()
