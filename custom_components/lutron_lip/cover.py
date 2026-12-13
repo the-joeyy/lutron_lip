@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
+import time
 import logging
 from typing import Any
 
@@ -571,8 +573,25 @@ class LutronCoverTimeBased(LutronOutput, CoverEntity, RestoreEntity):
         self.async_write_ha_state()
 
 
-class LutronCover(LutronOutput, CoverEntity):
-    """Representation of a Lutron shade."""
+# Travel speeds (% of the full travel per second) used until a shade's own speed has been learnt from an open /
+# close that ends with a reported position. Measured: a small shade ~7 %/s, a venetian's lift ~2.5 %/s.
+SHADE_SPEED = 7.0
+VENETIAN_SPEED = 2.5
+ATTR_TRAVEL_SPEED = "travel_speed"
+MOVE_TICK = timedelta(seconds=0.5)
+
+
+class LutronCover(LutronOutput, CoverEntity, RestoreEntity):
+    """A Lutron shade.
+
+    The processor reports a shade's level when a move to a level starts (its target, straight away) and when a
+    raise / lower stops or reaches the end (where it is), never during a move. So while a shade moves its
+    position is estimated from its travel speed, and the state is opening / closing.
+
+    Open / close start the motor (OUTPUT actions 2 / 3) rather than sending it to 100 / 0 (action 1): only a
+    raise / lower can be stopped (4). A move to a level (slider, scenes, keypads) is stopped by first turning it
+    into a raise / lower the same way.
+    """
 
     _attr_supported_features = (
         CoverEntityFeature.OPEN
@@ -583,7 +602,10 @@ class LutronCover(LutronOutput, CoverEntity):
 
     _attr_is_closed: bool | None = None
     _attr_current_cover_position: int | None = None
+    _attr_is_opening = False
+    _attr_is_closing = False
     _attr_assumed_state = True
+    _default_speed = SHADE_SPEED
 
     def __init__(
         self,
@@ -594,24 +616,79 @@ class LutronCover(LutronOutput, CoverEntity):
         """Initialize the device."""
         super().__init__(lutron_device, controller)
         self._config_entry = config_entry
+        self._pos: float | None = None
+        self._speed = self._default_speed
+        self._speed_learnt = False
+        # the move in progress: start level, target level, start time, and whether it's a raise / lower
+        self._move: dict[str, Any] | None = None
+        # a raise / lower that HA stopped, until its stop report comes (to learn the speed from)
+        self._stopped_move: tuple[float, float, float] | None = None
+        self._settle_until = 0.0
+        self._unsub_tick = None
 
-    # Open / close start the motor (OUTPUT actions 2 / 3) rather than sending it to 100 / 0 (action 1): the
-    # processor only stops (action 4) a movement started that way, and then reports where the shade stopped.
-    # A move to a set position (action 1) can't be stopped.
-    async def async_close_cover(self, **kwargs: Any) -> None:
-        """Close the cover."""
-        await self._execute_device_command(self._lutron_device.start_lowering)
+    async def async_added_to_hass(self) -> None:
+        """Subscribe, and restore the learnt travel speed."""
+        await super().async_added_to_hass()
+        last = await self.async_get_last_state()
+        if last is not None and last.attributes.get(ATTR_TRAVEL_SPEED) is not None:
+            try:
+                self._speed = float(last.attributes[ATTR_TRAVEL_SPEED])
+                self._speed_learnt = True
+            except (TypeError, ValueError):
+                pass
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Stop the move ticks."""
+        self._cancel_tick()
+        await super().async_will_remove_from_hass()
+
+    @property
+    def extra_state_attributes(self):
+        """Add the learnt travel speed (% per second)."""
+        attrs = dict(super().extra_state_attributes or {})
+        if self._speed_learnt:
+            attrs[ATTR_TRAVEL_SPEED] = round(self._speed, 2)
+        return attrs
+
+    def _motor_commands(self):
+        """The device's raise, lower and stop commands."""
+        device = self._lutron_device
+        return device.start_raising, device.start_lowering, device.stop
 
     async def async_open_cover(self, **kwargs: Any) -> None:
         """Open the cover."""
-        await self._execute_device_command(self._lutron_device.start_raising)
+        await self._run_motor(100)
+
+    async def async_close_cover(self, **kwargs: Any) -> None:
+        """Close the cover."""
+        await self._run_motor(0)
+
+    async def _run_motor(self, target: int) -> None:
+        raise_cmd, lower_cmd, _ = self._motor_commands()
+        await self._execute_device_command(raise_cmd if target else lower_cmd)
+        start = self._estimate()
+        if start is not None and abs(start - target) >= 1:
+            self._begin_move(start, target, motor=True)
 
     async def async_stop_cover(self, **kwargs: Any) -> None:
-        """Stop the shade (after open / close)."""
-        await self._execute_device_command(self._lutron_device.stop)
+        """Stop the shade."""
+        raise_cmd, lower_cmd, stop_cmd = self._motor_commands()
+        move = self._move
+        if move is not None:
+            now = time.monotonic()
+            self._end_move(self._estimate())  # the stop report then gives the real position
+            self._settle_until = now + 3
+            if move["motor"]:
+                self._stopped_move = (move["start"], move["t0"], now)
+            else:
+                await self._execute_device_command(
+                    raise_cmd if move["target"] > move["start"] else lower_cmd
+                )
+                await asyncio.sleep(0.4)
+        await self._execute_device_command(stop_cmd)
 
     async def async_set_cover_position(self, **kwargs: Any) -> None:
-        """Move the shade to a specific position."""
+        """Move the shade to a specific position (its report starts the move)."""
         if ATTR_POSITION in kwargs:
             position = kwargs[ATTR_POSITION]
             await self._execute_device_command(self._lutron_device.set_level, position)
@@ -620,14 +697,106 @@ class LutronCover(LutronOutput, CoverEntity):
         """Request the state of the cover."""
         await self._execute_device_command(self._lutron_device.get_level)
 
-    def _update_callback(self, value: int):
-        """Update the state attributes."""
-        self._attr_is_closed = value < 1
-        self._attr_current_cover_position = round(value)
-        self.async_write_ha_state()
+    def _update_callback(self, value: float):
+        """A level report: a move to a level starting, or where a raise / lower ended."""
         _LOGGER.debug(
             "Lutron ID: %d updated to %f", self._lutron_device.integration_id, value
         )
+        now = time.monotonic()
+        move = self._move
+        if self._pos is None:
+            self._end_move(value)
+            return
+        if move is not None and move["motor"]:
+            if abs(value - move["target"]) < 1:  # reached the end
+                self._learn_speed(move["start"], value, now - move["t0"])
+                self._end_move(value)
+                return
+            if abs(value - move["start"]) < 0.5:  # a query answered with the level before the move
+                return
+            if now - move["t0"] < 1.5:  # a raise / lower taking over a move to a level: where it was
+                move["start"], move["t0"] = value, now
+                self._show(value)
+                return
+        if now < self._settle_until:  # after a stop: where it stopped
+            if self._stopped_move is not None:
+                start, t0, t_stop = self._stopped_move
+                self._learn_speed(start, value, t_stop - t0)
+                self._stopped_move = None
+            self._end_move(value)
+            return
+        start = self._estimate()
+        if abs(value - start) < 1:
+            self._end_move(value)
+        else:
+            self._begin_move(start, value, motor=False)
+
+    def _estimate(self) -> float | None:
+        """Where the shade is now (estimated while it moves)."""
+        move = self._move
+        if move is None:
+            return self._pos
+        travelled = self._speed * (time.monotonic() - move["t0"])
+        if move["target"] > move["start"]:
+            return min(move["target"], move["start"] + travelled)
+        return max(move["target"], move["start"] - travelled)
+
+    def _begin_move(self, start: float, target: float, motor: bool) -> None:
+        self._move = {"start": start, "target": target, "t0": time.monotonic(), "motor": motor}
+        self._attr_is_opening = target > start
+        self._attr_is_closing = target < start
+        if self._unsub_tick is None:
+            self._unsub_tick = async_track_time_interval(self.hass, self._tick, MOVE_TICK)
+        self._show(start)
+
+    def _end_move(self, position: float | None) -> None:
+        self._move = None
+        self._attr_is_opening = self._attr_is_closing = False
+        self._cancel_tick()
+        if position is not None:
+            self._show(position)
+
+    def _cancel_tick(self) -> None:
+        if self._unsub_tick is not None:
+            self._unsub_tick()
+            self._unsub_tick = None
+
+    def _show(self, position: float) -> None:
+        self._pos = position
+        self._attr_current_cover_position = round(position)
+        self._attr_is_closed = round(position) == 0
+        self.async_write_ha_state()
+
+    @callback
+    def _tick(self, _now) -> None:
+        """Move the estimated position on; a move to a level ends when the estimate gets there, a raise /
+        lower when the processor reports the end (or after twice the expected time, then ask)."""
+        move = self._move
+        if move is None:
+            self._cancel_tick()
+            return
+        position = self._estimate()
+        if position == move["target"]:
+            if not move["motor"]:
+                self._end_move(position)
+                return
+            expected = abs(move["target"] - move["start"]) / self._speed
+            if time.monotonic() - move["t0"] > 2 * expected + 10:
+                self._end_move(position)
+                self.hass.async_create_task(self._request_state())
+                return
+        self._show(position)
+
+    def _learn_speed(self, start: float, end: float, seconds: float) -> None:
+        """Learn the travel speed from a raise / lower of at least 5% over at least 1.5 s."""
+        if seconds < 1.5 or abs(end - start) < 5:
+            return
+        speed = abs(end - start) / seconds
+        if not 0.3 <= speed <= 40:
+            return
+        self._speed = speed if not self._speed_learnt else (self._speed + speed) / 2
+        self._speed_learnt = True
+        _LOGGER.debug("%s: travel speed %.2f %%/s", self.entity_id, self._speed)
 
 
 class LutronVenetian(LutronCover):
@@ -645,6 +814,7 @@ class LutronVenetian(LutronCover):
         | CoverEntityFeature.SET_TILT_POSITION
     )
     _attr_current_cover_tilt_position: int | None = None
+    _default_speed = VENETIAN_SPEED
 
     async def async_added_to_hass(self) -> None:
         """Subscribe to lift (plain output) and tilt levels."""
@@ -653,17 +823,10 @@ class LutronVenetian(LutronCover):
             self._lutron_device.integration_id, TILT, self._tilt_callback
         )
 
-    async def async_open_cover(self, **kwargs: Any) -> None:
-        """Raise the blind."""
-        await self._execute_device_command(self._lutron_device.raise_lift)
-
-    async def async_close_cover(self, **kwargs: Any) -> None:
-        """Lower the blind."""
-        await self._execute_device_command(self._lutron_device.lower_lift)
-
-    async def async_stop_cover(self, **kwargs: Any) -> None:
-        """Stop the lift."""
-        await self._execute_device_command(self._lutron_device.stop_lift)
+    def _motor_commands(self):
+        """The lift's raise, lower and stop commands."""
+        device = self._lutron_device
+        return device.raise_lift, device.lower_lift, device.stop_lift
 
     async def async_open_cover_tilt(self, **kwargs: Any) -> None:
         """Open the slats (level)."""
