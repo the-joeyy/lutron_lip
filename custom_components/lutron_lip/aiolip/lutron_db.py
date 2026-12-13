@@ -509,6 +509,22 @@ class Output(Device):
         """Return a command to get a venetian blind's tilt level."""
         return self._query(LIPAction.OUTPUT_TILT_LEVEL)
 
+    def raise_lift(self) -> LIPCommand:
+        """Return a command to start raising a venetian blind's lift (stop_lift stops it)."""
+        return self._execute(LIPAction.OUTPUT_START_RAISING_LIFT)
+
+    def lower_lift(self) -> LIPCommand:
+        """Return a command to start lowering a venetian blind's lift."""
+        return self._execute(LIPAction.OUTPUT_START_LOWERING_LIFT)
+
+    def raise_tilt(self) -> LIPCommand:
+        """Return a command to start raising a venetian blind's tilt (stop_tilt stops it)."""
+        return self._execute(LIPAction.OUTPUT_START_RAISING_TILT)
+
+    def lower_tilt(self) -> LIPCommand:
+        """Return a command to start lowering a venetian blind's tilt."""
+        return self._execute(LIPAction.OUTPUT_START_LOWERING_TILT)
+
     def stop_lift(self) -> LIPCommand:
         """Return a command to stop a venetian blind's lift."""
         return self._execute(LIPAction.OUTPUT_STOP_LIFT)

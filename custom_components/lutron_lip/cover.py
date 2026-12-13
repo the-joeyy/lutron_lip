@@ -595,16 +595,19 @@ class LutronCover(LutronOutput, CoverEntity):
         super().__init__(lutron_device, controller)
         self._config_entry = config_entry
 
+    # Open / close start the motor (OUTPUT actions 2 / 3) rather than sending it to 100 / 0 (action 1): the
+    # processor only stops (action 4) a movement started that way, and then reports where the shade stopped.
+    # A move to a set position (action 1) can't be stopped.
     async def async_close_cover(self, **kwargs: Any) -> None:
         """Close the cover."""
-        await self._execute_device_command(self._lutron_device.set_level, 0)
+        await self._execute_device_command(self._lutron_device.start_lowering)
 
     async def async_open_cover(self, **kwargs: Any) -> None:
         """Open the cover."""
-        await self._execute_device_command(self._lutron_device.set_level, 100)
+        await self._execute_device_command(self._lutron_device.start_raising)
 
     async def async_stop_cover(self, **kwargs: Any) -> None:
-        """Stop the shade."""
+        """Stop the shade (after open / close)."""
         await self._execute_device_command(self._lutron_device.stop)
 
     async def async_set_cover_position(self, **kwargs: Any) -> None:
@@ -620,7 +623,7 @@ class LutronCover(LutronOutput, CoverEntity):
     def _update_callback(self, value: int):
         """Update the state attributes."""
         self._attr_is_closed = value < 1
-        self._attr_current_cover_position = value
+        self._attr_current_cover_position = round(value)
         self.async_write_ha_state()
         _LOGGER.debug(
             "Lutron ID: %d updated to %f", self._lutron_device.integration_id, value
@@ -628,7 +631,8 @@ class LutronCover(LutronOutput, CoverEntity):
 
 
 class LutronVenetian(LutronCover):
-    """A Lutron venetian blind: lift (OUTPUT action 1) and tilt (action 9)."""
+    """A Lutron venetian blind: lift (OUTPUT action 1; start raising / lowering 14 / 15, stop 16) and tilt
+    (action 9; start raising / lowering 11 / 12, stop 13)."""
 
     _attr_supported_features = (
         CoverEntityFeature.OPEN
@@ -649,17 +653,25 @@ class LutronVenetian(LutronCover):
             self._lutron_device.integration_id, TILT, self._tilt_callback
         )
 
+    async def async_open_cover(self, **kwargs: Any) -> None:
+        """Raise the blind."""
+        await self._execute_device_command(self._lutron_device.raise_lift)
+
+    async def async_close_cover(self, **kwargs: Any) -> None:
+        """Lower the blind."""
+        await self._execute_device_command(self._lutron_device.lower_lift)
+
     async def async_stop_cover(self, **kwargs: Any) -> None:
         """Stop the lift."""
         await self._execute_device_command(self._lutron_device.stop_lift)
 
     async def async_open_cover_tilt(self, **kwargs: Any) -> None:
         """Open the slats."""
-        await self._execute_device_command(self._lutron_device.set_tilt, 100)
+        await self._execute_device_command(self._lutron_device.raise_tilt)
 
     async def async_close_cover_tilt(self, **kwargs: Any) -> None:
         """Close the slats."""
-        await self._execute_device_command(self._lutron_device.set_tilt, 0)
+        await self._execute_device_command(self._lutron_device.lower_tilt)
 
     async def async_stop_cover_tilt(self, **kwargs: Any) -> None:
         """Stop the slats."""

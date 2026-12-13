@@ -93,7 +93,11 @@ class LIPAction(IntEnum):
     OUTPUT_FLASH = 5
     OUTPUT_TILT_LEVEL = 9  # venetian blinds: set / get the tilt level only
     OUTPUT_LIFT_TILT_LEVEL = 10  # venetian blinds: set / get lift and tilt
+    OUTPUT_START_RAISING_TILT = 11  # venetian blinds: start raising the tilt (until stopped or at the top)
+    OUTPUT_START_LOWERING_TILT = 12  # venetian blinds: start lowering the tilt
     OUTPUT_STOP_TILT = 13  # venetian blinds: stop tilt
+    OUTPUT_START_RAISING_LIFT = 14  # venetian blinds: start raising the lift
+    OUTPUT_START_LOWERING_LIFT = 15  # venetian blinds: start lowering the lift
     OUTPUT_STOP_LIFT = 16  # venetian blinds: stop lift
     OUTPUT_MOTOR_JOG_RAISE = 18
     OUTPUT_MOTOR_JOG_LOWER = 19
