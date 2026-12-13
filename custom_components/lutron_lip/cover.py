@@ -578,7 +578,10 @@ class LutronCoverTimeBased(LutronOutput, CoverEntity, RestoreEntity):
 SHADE_SPEED = 7.0
 VENETIAN_SPEED = 2.5
 ATTR_TRAVEL_SPEED = "travel_speed"
-MOVE_TICK = timedelta(seconds=0.5)
+# While a shade moves its estimated position goes up / down 1% at a time (a tick every 1 / speed seconds),
+# at most every 0.15 s and at least every 0.5 s; the state is written only when the rounded position changes.
+MIN_TICK = 0.15
+MAX_TICK = 0.5
 
 
 class LutronCover(LutronOutput, CoverEntity, RestoreEntity):
@@ -678,9 +681,10 @@ class LutronCover(LutronOutput, CoverEntity, RestoreEntity):
             now = time.monotonic()
             self._end_move(self._estimate())  # the stop report then gives the real position
             self._settle_until = now + 3
-            if move["motor"]:
-                self._stopped_move = (move["start"], move["t0"], now)
-            else:
+            # Where it stopped, reported next, gives a speed (a move to a level reports where it got to as soon
+            # as the raise / lower below takes over)
+            self._stopped_move = (move["start"], move["t0"], now)
+            if not move["motor"]:
                 await self._execute_device_command(
                     raise_cmd if move["target"] > move["start"] else lower_cmd
                 )
@@ -746,7 +750,8 @@ class LutronCover(LutronOutput, CoverEntity, RestoreEntity):
         self._attr_is_opening = target > start
         self._attr_is_closing = target < start
         if self._unsub_tick is None:
-            self._unsub_tick = async_track_time_interval(self.hass, self._tick, MOVE_TICK)
+            tick = min(MAX_TICK, max(MIN_TICK, 1 / self._speed))
+            self._unsub_tick = async_track_time_interval(self.hass, self._tick, timedelta(seconds=tick))
         self._show(start)
 
     def _end_move(self, position: float | None) -> None:
@@ -785,10 +790,14 @@ class LutronCover(LutronOutput, CoverEntity, RestoreEntity):
                 self._end_move(position)
                 self.hass.async_create_task(self._request_state())
                 return
-        self._show(position)
+        if round(position) != self._attr_current_cover_position:
+            self._show(position)
+        else:
+            self._pos = position
 
     def _learn_speed(self, start: float, end: float, seconds: float) -> None:
-        """Learn the travel speed from a raise / lower of at least 5% over at least 1.5 s."""
+        """Learn the travel speed from a move (raise / lower to the end, or any move stopped) of at least 5% over
+        at least 1.5 s."""
         if seconds < 1.5 or abs(end - start) < 5:
             return
         speed = abs(end - start) / seconds
