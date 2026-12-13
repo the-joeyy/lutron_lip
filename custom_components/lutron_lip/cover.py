@@ -632,7 +632,8 @@ class LutronCover(LutronOutput, CoverEntity):
 
 class LutronVenetian(LutronCover):
     """A Lutron venetian blind: lift (OUTPUT action 1; start raising / lowering 14 / 15, stop 16) and tilt
-    (action 9; start raising / lowering 11 / 12, stop 13)."""
+    (action 9). Lutron's tilt runs 0-100 with 50 the slats level (open) and 0 / 100 closed either way, so
+    open tilt goes to 50 and close tilt to 0."""
 
     _attr_supported_features = (
         CoverEntityFeature.OPEN
@@ -641,7 +642,6 @@ class LutronVenetian(LutronCover):
         | CoverEntityFeature.SET_POSITION
         | CoverEntityFeature.OPEN_TILT
         | CoverEntityFeature.CLOSE_TILT
-        | CoverEntityFeature.STOP_TILT
         | CoverEntityFeature.SET_TILT_POSITION
     )
     _attr_current_cover_tilt_position: int | None = None
@@ -666,16 +666,12 @@ class LutronVenetian(LutronCover):
         await self._execute_device_command(self._lutron_device.stop_lift)
 
     async def async_open_cover_tilt(self, **kwargs: Any) -> None:
-        """Open the slats."""
-        await self._execute_device_command(self._lutron_device.raise_tilt)
+        """Open the slats (level)."""
+        await self._execute_device_command(self._lutron_device.set_tilt, 50)
 
     async def async_close_cover_tilt(self, **kwargs: Any) -> None:
         """Close the slats."""
-        await self._execute_device_command(self._lutron_device.lower_tilt)
-
-    async def async_stop_cover_tilt(self, **kwargs: Any) -> None:
-        """Stop the slats."""
-        await self._execute_device_command(self._lutron_device.stop_tilt)
+        await self._execute_device_command(self._lutron_device.set_tilt, 0)
 
     async def async_set_cover_tilt_position(self, **kwargs: Any) -> None:
         """Move the slats to a tilt level."""
