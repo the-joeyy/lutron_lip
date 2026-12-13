@@ -34,7 +34,7 @@ from homeassistant.helpers.entity_component import DATA_INSTANCES
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback, async_get_current_platform
 import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.event import async_track_time_interval
-from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.helpers.restore_state import ExtraStoredData, RestoreEntity
 from homeassistant.helpers.service import async_extract_entity_ids
 
 
@@ -574,10 +574,29 @@ class LutronCoverTimeBased(LutronOutput, CoverEntity, RestoreEntity):
 
 
 # Travel speeds (% of the full travel per second) used until a shade's own speed has been learnt from an open /
-# close that ends with a reported position. Measured: a small shade ~7 %/s, a venetian's lift ~2.5 %/s.
-SHADE_SPEED = 7.0
-VENETIAN_SPEED = 2.5
+# close that ends with a reported position, or a move HA stopped. Measured: a window shade ~10 %/s, a patio door's
+# ~5 %/s, a venetian's lift ~2.8 %/s.
+SHADE_SPEED = 10.0
+VENETIAN_SPEED = 2.8
 ATTR_TRAVEL_SPEED = "travel_speed"
+# Timing around a move (measured on four shades, 13 Dec 2026: full, partial and stopped moves all fit): a shade starts
+# moving about MOTOR_DELAY after the command (or after the processor reports a move to a level), its end-of-travel
+# report comes about REPORT_LAG after it gets there, and after a stop command it runs on for about STOP_RUN_ON.
+MOTOR_DELAY = 0.8
+REPORT_LAG = 0.65
+STOP_RUN_ON = 0.15
+# Speeds learnt before 0.2.16 counted the delays as travel; they're converted once (as if from a full move).
+SPEED_MODEL = 2
+
+
+class _SpeedData(ExtraStoredData):
+    """The learnt travel speed, kept by HA's restore state (not shown as an attribute)."""
+
+    def __init__(self, speed: float) -> None:
+        self.speed = speed
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"travel_speed": self.speed, "model": SPEED_MODEL}
 # While a shade moves its estimated position goes up / down 1% at a time (a tick every 1 / speed seconds),
 # at most every 0.15 s and at least every 0.5 s; the state is written only when the rounded position changes.
 MIN_TICK = 0.15
@@ -589,7 +608,8 @@ class LutronCover(LutronOutput, CoverEntity, RestoreEntity):
 
     The processor reports a shade's level when a move to a level starts (its target, straight away) and when a
     raise / lower stops or reaches the end (where it is), never during a move. So while a shade moves its
-    position is estimated from its travel speed, and the state is opening / closing.
+    position is estimated from its travel speed (after the motor's start delay), and the state is opening /
+    closing.
 
     Open / close start the motor (OUTPUT actions 2 / 3) rather than sending it to 100 / 0 (action 1): only a
     raise / lower can be stopped (4). A move to a level (slider, scenes, keypads) is stopped by first turning it
@@ -632,13 +652,27 @@ class LutronCover(LutronOutput, CoverEntity, RestoreEntity):
     async def async_added_to_hass(self) -> None:
         """Subscribe, and restore the learnt travel speed."""
         await super().async_added_to_hass()
-        last = await self.async_get_last_state()
-        if last is not None and last.attributes.get(ATTR_TRAVEL_SPEED) is not None:
-            try:
-                self._speed = float(last.attributes[ATTR_TRAVEL_SPEED])
+        extra = await self.async_get_last_extra_data()
+        data = extra.as_dict() if extra is not None else {}
+        try:
+            if data.get("model") == SPEED_MODEL:
+                self._speed = float(data["travel_speed"])
                 self._speed_learnt = True
-            except (TypeError, ValueError):
-                pass
+                return
+            last = await self.async_get_last_state()
+            old = last.attributes.get(ATTR_TRAVEL_SPEED) if last is not None else None
+            if old is not None:  # learnt before 0.2.16: take its delays out, as from a full move
+                full = 100 / float(old) - MOTOR_DELAY - REPORT_LAG
+                if full > 1:
+                    self._speed = min(40.0, 100 / full)
+                    self._speed_learnt = True
+        except (TypeError, ValueError, KeyError):
+            pass
+
+    @property
+    def extra_restore_state_data(self) -> ExtraStoredData | None:
+        """Keep the learnt speed across restarts."""
+        return _SpeedData(self._speed) if self._speed_learnt else None
 
     async def async_will_remove_from_hass(self) -> None:
         """Stop the move ticks."""
@@ -679,11 +713,12 @@ class LutronCover(LutronOutput, CoverEntity, RestoreEntity):
         move = self._move
         if move is not None:
             now = time.monotonic()
-            self._end_move(self._estimate())  # the stop report then gives the real position
+            # where it will stop (it runs on a little); the stop report then gives the real position
+            self._end_move(self._estimate(now + STOP_RUN_ON))
             self._settle_until = now + 3
             # Where it stopped, reported next, gives a speed (a move to a level reports where it got to as soon
-            # as the raise / lower below takes over)
-            self._stopped_move = (move["start"], move["t0"], now)
+            # as the raise / lower below takes over): it travelled from the start delay to the stop's run-on
+            self._stopped_move = (move["start"], move["t0"] + move["delay"], now + STOP_RUN_ON)
             if not move["motor"]:
                 await self._execute_device_command(
                     raise_cmd if move["target"] > move["start"] else lower_cmd
@@ -712,14 +747,14 @@ class LutronCover(LutronOutput, CoverEntity, RestoreEntity):
             self._end_move(value)
             return
         if move is not None and move["motor"]:
-            if abs(value - move["target"]) < 1:  # reached the end
-                self._learn_speed(move["start"], value, now - move["t0"])
+            if abs(value - move["target"]) < 1:  # reached the end (reported a little after it got there)
+                self._learn_speed(move["start"], value, now - move["t0"] - move["delay"] - REPORT_LAG)
                 self._end_move(value)
                 return
             if abs(value - move["start"]) < 0.5:  # a query answered with the level before the move
                 return
             if now - move["t0"] < 1.5:  # a raise / lower taking over a move to a level: where it was
-                move["start"], move["t0"] = value, now
+                move["start"], move["t0"], move["delay"] = value, now, 0.0  # already moving
                 self._show(value)
                 return
         if now < self._settle_until:  # after a stop: where it stopped
@@ -735,18 +770,22 @@ class LutronCover(LutronOutput, CoverEntity, RestoreEntity):
         else:
             self._begin_move(start, value, motor=False)
 
-    def _estimate(self) -> float | None:
-        """Where the shade is now (estimated while it moves)."""
+    def _estimate(self, at: float | None = None) -> float | None:
+        """Where the shade is now, or at monotonic time `at` (estimated while it moves: still for the motor's start
+        delay, then at the travel speed)."""
         move = self._move
         if move is None:
             return self._pos
-        travelled = self._speed * (time.monotonic() - move["t0"])
+        moving = (time.monotonic() if at is None else at) - move["t0"] - move["delay"]
+        travelled = self._speed * max(0.0, moving)
         if move["target"] > move["start"]:
             return min(move["target"], move["start"] + travelled)
         return max(move["target"], move["start"] - travelled)
 
     def _begin_move(self, start: float, target: float, motor: bool) -> None:
-        self._move = {"start": start, "target": target, "t0": time.monotonic(), "motor": motor}
+        # a new command while it's already moving: no start delay (it's in motion)
+        delay = 0.0 if self._move is not None else MOTOR_DELAY
+        self._move = {"start": start, "target": target, "t0": time.monotonic(), "motor": motor, "delay": delay}
         self._attr_is_opening = target > start
         self._attr_is_closing = target < start
         if self._unsub_tick is None:
@@ -785,7 +824,7 @@ class LutronCover(LutronOutput, CoverEntity, RestoreEntity):
             if not move["motor"]:
                 self._end_move(position)
                 return
-            expected = abs(move["target"] - move["start"]) / self._speed
+            expected = abs(move["target"] - move["start"]) / self._speed + move["delay"] + REPORT_LAG
             if time.monotonic() - move["t0"] > 2 * expected + 10:
                 self._end_move(position)
                 self.hass.async_create_task(self._request_state())
@@ -797,8 +836,8 @@ class LutronCover(LutronOutput, CoverEntity, RestoreEntity):
 
     def _learn_speed(self, start: float, end: float, seconds: float) -> None:
         """Learn the travel speed from a move (raise / lower to the end, or any move stopped) of at least 5% over
-        at least 1.5 s."""
-        if seconds < 1.5 or abs(end - start) < 5:
+        at least 1 s of travel (`seconds`: the time it was moving, delays taken out)."""
+        if seconds < 1 or abs(end - start) < 5:
             return
         speed = abs(end - start) / seconds
         if not 0.3 <= speed <= 40:
