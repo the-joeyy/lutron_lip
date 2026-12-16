@@ -585,6 +585,10 @@ ATTR_TRAVEL_SPEED = "travel_speed"
 MOTOR_DELAY = 0.8
 REPORT_LAG = 0.65
 STOP_RUN_ON = 0.15
+# Until a shade has learnt its speed, wait for its end-of-travel report as if it were this slow (the slowest seen,
+# kitchen roof glass, take ~50 s); a report that comes after HA stopped waiting still teaches the speed.
+SLOWEST_SPEED = 1.5
+LATE_REPORT_WINDOW = 180
 # Speeds learnt before 0.2.16 counted the delays as travel; they're converted once (as if from a full move).
 SPEED_MODEL = 2
 
@@ -648,6 +652,8 @@ class LutronCover(LutronOutput, CoverEntity, RestoreEntity):
         self._stopped_move: tuple[float, float, float] | None = None
         self._settle_until = 0.0
         self._unsub_tick = None
+        # a raise / lower HA stopped waiting for (start, target, time it started moving, when HA gave up)
+        self._late: tuple[float, float, float, float] | None = None
 
     async def async_added_to_hass(self) -> None:
         """Subscribe, and restore the learnt travel speed."""
@@ -757,6 +763,14 @@ class LutronCover(LutronOutput, CoverEntity, RestoreEntity):
                 move["start"], move["t0"], move["delay"] = value, now, 0.0  # already moving
                 self._show(value)
                 return
+        late = self._late
+        if move is None and late is not None:  # the end of a raise / lower HA had stopped waiting for
+            self._late = None
+            start, target, t_moving, gave_up = late
+            if now - gave_up < LATE_REPORT_WINDOW and abs(value - target) < 1:
+                self._learn_speed(start, value, now - t_moving - REPORT_LAG)
+                self._end_move(value)
+                return
         if now < self._settle_until:  # after a stop: where it stopped
             if self._stopped_move is not None:
                 start, t0, t_stop = self._stopped_move
@@ -785,6 +799,7 @@ class LutronCover(LutronOutput, CoverEntity, RestoreEntity):
     def _begin_move(self, start: float, target: float, motor: bool) -> None:
         # a new command while it's already moving: no start delay (it's in motion)
         delay = 0.0 if self._move is not None else MOTOR_DELAY
+        self._late = None
         self._move = {"start": start, "target": target, "t0": time.monotonic(), "motor": motor, "delay": delay}
         self._attr_is_opening = target > start
         self._attr_is_closing = target < start
@@ -824,8 +839,11 @@ class LutronCover(LutronOutput, CoverEntity, RestoreEntity):
             if not move["motor"]:
                 self._end_move(position)
                 return
-            expected = abs(move["target"] - move["start"]) / self._speed + move["delay"] + REPORT_LAG
-            if time.monotonic() - move["t0"] > 2 * expected + 10:
+            speed = self._speed if self._speed_learnt else min(self._speed, SLOWEST_SPEED)
+            expected = abs(move["target"] - move["start"]) / speed + move["delay"] + REPORT_LAG
+            now = time.monotonic()
+            if now - move["t0"] > 2 * expected + 10:
+                self._late = (move["start"], move["target"], move["t0"] + move["delay"], now)
                 self._end_move(position)
                 self.hass.async_create_task(self._request_state())
                 return
