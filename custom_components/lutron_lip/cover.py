@@ -589,6 +589,10 @@ STOP_RUN_ON = 0.15
 # kitchen roof glass, take ~50 s); a report that comes after HA stopped waiting still teaches the speed.
 SLOWEST_SPEED = 1.5
 LATE_REPORT_WINDOW = 180
+# HA asks for the level when it gives up waiting; that answer (within QUERY_ANSWER s) isn't an end report. Nothing
+# real is slower than MIN_SPEED (the slowest venetian ~3 %/s), so a slower "speed" is a misreading and is dropped.
+QUERY_ANSWER = 3
+MIN_SPEED = 1.0
 # Speeds learnt before 0.2.16 counted the delays as travel; they're converted once (as if from a full move).
 SPEED_MODEL = 2
 
@@ -662,8 +666,9 @@ class LutronCover(LutronOutput, CoverEntity, RestoreEntity):
         data = extra.as_dict() if extra is not None else {}
         try:
             if data.get("model") == SPEED_MODEL:
-                self._speed = float(data["travel_speed"])
-                self._speed_learnt = True
+                if float(data["travel_speed"]) >= MIN_SPEED:  # else a misreading (0.2.17): learn it again
+                    self._speed = float(data["travel_speed"])
+                    self._speed_learnt = True
                 return
             last = await self.async_get_last_state()
             old = last.attributes.get(ATTR_TRAVEL_SPEED) if last is not None else None
@@ -767,7 +772,7 @@ class LutronCover(LutronOutput, CoverEntity, RestoreEntity):
         if move is None and late is not None:  # the end of a raise / lower HA had stopped waiting for
             self._late = None
             start, target, t_moving, gave_up = late
-            if now - gave_up < LATE_REPORT_WINDOW and abs(value - target) < 1:
+            if QUERY_ANSWER < now - gave_up < LATE_REPORT_WINDOW and abs(value - target) < 1:
                 self._learn_speed(start, value, now - t_moving - REPORT_LAG)
                 self._end_move(value)
                 return
@@ -858,7 +863,7 @@ class LutronCover(LutronOutput, CoverEntity, RestoreEntity):
         if seconds < 1 or abs(end - start) < 5:
             return
         speed = abs(end - start) / seconds
-        if not 0.3 <= speed <= 40:
+        if not MIN_SPEED <= speed <= 40:
             return
         self._speed = speed if not self._speed_learnt else (self._speed + speed) / 2
         self._speed_learnt = True
