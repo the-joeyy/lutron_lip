@@ -33,3 +33,24 @@ set_known_action:
     action:
       description: must be one of open, close or stop
       example: open
+set_travel_speed:
+  name: Set travel speed
+  description: >-
+    Set a shade's travel speed by hand, from how long a full open or close takes. For a shade whose speed can't be
+    learnt (one that reports where it's going as soon as it starts). Kept like a learnt speed.
+  target:
+    entity:
+      integration: lutron_lip
+      domain: cover
+  fields:
+    seconds:
+      name: Seconds
+      description: How long a full open or close takes.
+      required: true
+      example: 20
+      selector:
+        number:
+          min: 2.5
+          max: 100
+          step: 0.5
+          unit_of_measurement: s
